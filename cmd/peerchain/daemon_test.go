@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/3toInf/peerchain/internal/config"
 )
 
 // Re-enter the real CLI for both the launcher and its detached child.
@@ -44,9 +47,13 @@ func testCLI(t *testing.T, dir string, ok bool, args ...string) string {
 
 func startBackground(t *testing.T, dir, state string, args ...string) *os.Process {
 	t.Helper()
-	out := testCLI(t, dir, true, args...)
+	return checkBackground(t, testCLI(t, dir, true, args...), args[0], state)
+}
+
+func checkBackground(t *testing.T, out, role, state string) *os.Process {
+	t.Helper()
 	var pid int
-	if _, err := fmt.Sscanf(out, "peerchain "+args[0]+" "+state+" pid=%d", &pid); err != nil || pid <= 1 {
+	if _, err := fmt.Sscanf(out, "peerchain "+role+" "+state+" pid=%d", &pid); err != nil || pid <= 1 {
 		t.Fatal(out)
 	}
 	proc, err := os.FindProcess(pid)
@@ -146,5 +153,70 @@ func TestConfigOverrides(t *testing.T) {
 	}
 	if out := testCLI(t, dir, false, "server", "--config", path); !strings.Contains(out, "unsupported option") {
 		t.Fatal(out)
+	}
+}
+
+func TestDaemonSingleRead(t *testing.T) {
+	dir := t.TempDir()
+	testCLI(t, dir, true, "keygen", "--output", "id")
+	ln := listen(t, "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "server", "--config", "/dev/stdin", "--listen", addr)
+	cmd.Dir = dir
+	// A legacy environment variable must not suppress detachment.
+	cmd.Env = append(os.Environ(), "PEERCHAIN_TEST_CLI=1", "PEERCHAIN_DAEMON_CHILD=1", "GORACE=atexit_sleep_ms=0")
+	cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"daemon":true,"listen":"overridden","key":%q,"authorized-key":%q,"allow-ports":[8080]}`, filepath.Join(dir, "id.key"), filepath.Join(dir, "id.pub")))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	checkBackground(t, string(out), "server", "ready")
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}
+
+func TestRejectMissingControlSocket(t *testing.T) {
+	out := testCLI(t, t.TempDir(), false, childCommand)
+	if !strings.Contains(out, "invalid daemon launcher") {
+		t.Fatal(out)
+	}
+}
+
+func TestDaemonStartupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cmd     *exec.Cmd
+		timeout time.Duration
+	}{
+		{"timeout", exec.Command("sleep", "10"), 100 * time.Millisecond},
+		{"early exit", exec.Command("true"), 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+			defer cancel()
+			_, err := launch(ctx, tc.cmd, config.Settings{})
+			if err == nil {
+				t.Fatal("unexpected success")
+			}
+			if tc.name == "timeout" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			if tc.name == "early exit" && !strings.Contains(err.Error(), "child exited") {
+				t.Fatal(err)
+			}
+			if tc.cmd.ProcessState == nil {
+				t.Fatal("failed child was not reaped")
+			}
+		})
 	}
 }

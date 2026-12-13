@@ -125,7 +125,7 @@ Both `server` and `client` accept `--config FILE`. Copy [server.json](examples/s
 
 - Use one JSON object per host. Field names match the flags without the leading `--`. Use numbers in `"allow-ports": [8080, 8443]`, strings in `"forward": ["8080:127.0.0.1:3000"]`, and a boolean for `"daemon"`. Other values are strings.
 - Explicit flags override file settings, which override defaults. Providing any `--forward` flags replaces the whole file list. Use `--daemon=false` to override `"daemon": true`.
-- Relative key and log paths in JSON resolve from the file’s directory. Paths on the command line resolve from the working directory.
+- Relative key and log paths in JSON resolve from the file’s directory. Paths on the command line resolve from the working directory. With `--config /dev/stdin`, use absolute paths in JSON to avoid resolving them under `/dev`.
 - Unknown, duplicate, or wrong-role fields fail at startup. Restart the affected process to apply changes.
 
 ## Daemon mode
@@ -146,7 +146,11 @@ The launcher prints the background PID and log path, then exits. For example, `p
 | --- | --- |
 | `ready` | B bound its tunnel port, or A registered all mappings. |
 | `retrying` | A's first connection attempt failed temporarily. It keeps retrying in the background. Check the log for `registered` before using the mapped ports. |
-| Nonzero exit | Startup failed. Check the reported error and log for invalid keys, port conflicts, or rejected mappings. The launcher waits up to 35 seconds. |
+| Nonzero exit | Startup failed. Check the reported error and log for invalid keys, port conflicts, or rejected mappings. The launcher waits up to 35 seconds for the child’s startup response. |
+
+The launcher reads the configuration once and sends the merged settings to the child over a private Unix socket. Changes take effect on restart.
+
+Log files must be regular files, separate from the configuration and both keys. Peerchain checks file identity, including symbolic and hard links, and rejects FIFOs, devices, and directories.
 
 Daemon logs append to `peerchain-server.log` or `peerchain-client.log` in the launch directory unless you set `--log-file`. Stop a daemon with `kill -TERM PID`, replacing `PID` with the printed process ID. Daemon mode does not install a service or restart an exited process.
 
