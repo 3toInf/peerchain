@@ -22,12 +22,45 @@ func main() {
 	err := run(ctx, os.Args[1:])
 	stop()
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
-		slog.Error("peerchain", "error", err)
+		fmt.Fprintln(os.Stderr, "peerchain:", err)
 		os.Exit(1)
 	}
 }
 
 func run(ctx context.Context, args []string) error {
+	child := os.Getenv(childEnv) == "1"
+	report := startupReporter(child)
+	err := execute(ctx, args, child, report)
+	if err != nil {
+		report(err.Error())
+	}
+	return err
+}
+
+func applyConfig(f *flag.FlagSet, path string) error {
+	values, err := config.FileValues(path)
+	if err != nil {
+		return err
+	}
+	explicit := map[string]bool{}
+	f.Visit(func(option *flag.Flag) { explicit[option.Name] = true })
+	for name, list := range values {
+		if f.Lookup(name) == nil {
+			return fmt.Errorf("%s: unsupported option %q for %s", path, name, f.Name())
+		}
+		if explicit[name] {
+			continue
+		}
+		for _, value := range list {
+			if err := f.Set(name, value); err != nil {
+				return fmt.Errorf("%s: %s: %w", path, name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func execute(ctx context.Context, args []string, child bool, report func(string)) error {
 	const usage = "usage: peerchain {keygen|server|client} [flags]"
 	if len(args) == 0 {
 		return errors.New(usage)
@@ -36,6 +69,8 @@ func run(ctx context.Context, args []string) error {
 	f := flag.NewFlagSet("peerchain "+cmd, flag.ContinueOnError)
 	var private, public, address, ports, output string
 	var level slog.Level
+	var path, logPath string
+	var daemon bool
 	f.TextVar(&level, "log-level", slog.LevelInfo, "debug, info, warn or error")
 	m := config.Mappings{}
 	switch cmd {
@@ -56,6 +91,15 @@ func run(ctx context.Context, args []string) error {
 		return errors.New(usage)
 	}
 	if cmd != "keygen" {
+		f.Func("config", "JSON configuration file", func(value string) error {
+			if value == "" {
+				return errors.New("empty configuration path")
+			}
+			path = value
+			return nil
+		})
+		f.BoolVar(&daemon, "daemon", false, "detach and print the background PID")
+		f.StringVar(&logPath, "log-file", "", "append logs to a file (daemon default: peerchain-"+cmd+".log)")
 		f.StringVar(&private, "key", "", "local private key")
 	}
 	if err := f.Parse(args[1:]); err != nil {
@@ -64,7 +108,28 @@ func run(ctx context.Context, args []string) error {
 	if f.NArg() != 0 {
 		return errors.New("unexpected positional argument")
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	if path != "" {
+		if err := applyConfig(f, path); err != nil {
+			return err
+		}
+	}
+	if daemon && logPath == "" {
+		logPath = "peerchain-" + cmd + ".log"
+	}
+	logFile := os.Stderr
+	if logPath != "" && !child {
+		file, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		logFile = file
+	}
+	if daemon && !child {
+		return daemonStart(ctx, args, logFile)
+	}
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: level})))
 	if cmd == "keygen" {
 		return auth.Generate(output)
 	}
@@ -82,7 +147,13 @@ func run(ctx context.Context, args []string) error {
 		if len(m) == 0 {
 			return errors.New("--forward is required")
 		}
-		return client.Run(ctx, address, keys, m)
+		return client.RunWithStatus(ctx, address, keys, m, func(ready bool) {
+			if ready {
+				report("ready")
+			} else {
+				report("retrying")
+			}
+		})
 	}
 	allowed, err := config.Allowed(ports)
 	if err != nil {
@@ -92,5 +163,6 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	report("ready")
 	return server.Serve(ctx, ln, keys, allowed)
 }
