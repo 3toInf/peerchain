@@ -22,6 +22,14 @@ import (
 var rejected = errors.New("mapping rejected")
 
 func Run(ctx context.Context, address string, keys auth.Keys, m config.Mappings) error {
+	return RunWithStatus(ctx, address, keys, m, func(bool) {})
+}
+
+// RunWithStatus reports the outcome of the first connection attempt. A
+// transient failure leaves the reconnect loop running in the background.
+func RunWithStatus(ctx context.Context, address string, keys auth.Keys, m config.Mappings, status func(bool)) error {
+	var once sync.Once
+	report := func(ready bool) { once.Do(func() { status(ready) }) }
 	cfg := &ssh.ClientConfig{
 		User:            "peerchain",
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(keys.Local)},
@@ -29,7 +37,7 @@ func Run(ctx context.Context, address string, keys auth.Keys, m config.Mappings)
 	}
 	delay := time.Second
 	for {
-		ready, err := connect(ctx, address, cfg, m)
+		ready, err := connect(ctx, address, cfg, m, report)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -37,6 +45,7 @@ func Run(ctx context.Context, address string, keys auth.Keys, m config.Mappings)
 		if errors.Is(err, auth.ErrIdentity) || errors.Is(err, rejected) || strings.Contains(err.Error(), "unable to authenticate") {
 			return err
 		}
+		report(false)
 		if ready {
 			delay = time.Second
 		}
@@ -50,7 +59,7 @@ func Run(ctx context.Context, address string, keys auth.Keys, m config.Mappings)
 	}
 }
 
-func connect(parent context.Context, address string, cfg *ssh.ClientConfig, m config.Mappings) (bool, error) {
+func connect(parent context.Context, address string, cfg *ssh.ClientConfig, m config.Mappings, report func(bool)) (bool, error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	dialer := net.Dialer{Timeout: tunnel.Timeout}
@@ -103,6 +112,7 @@ func connect(parent context.Context, address string, cfg *ssh.ClientConfig, m co
 		registered = append(registered, msg)
 		slog.Info("registered", "port", p, "target", m[p])
 	}
+	report(true)
 	return true, c.Wait()
 }
 

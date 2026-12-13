@@ -1,0 +1,7 @@
+{
+  "listen": "0.0.0.0:7000",
+  "key": "server.key",
+  "authorized-key": "client.pub",
+  "allow-ports": [8080, 8443],
+  "log-level": "info"
+}

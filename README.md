@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 Expose a local TCP service through a public host when the machine running the service has no public IP. Peerchain runs as a single Go binary on each host. It embeds SSH, so neither host needs an SSH daemon or a system login for the tunnel.
 
-[Quick start](#quick-start) · [Multiple ports](#multiple-ports) · [CLI reference](#cli-reference) · [Operations](#operations) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Quick start](#quick-start) · [Multiple ports](#multiple-ports) · [Configuration](#configuration) · [Daemon mode](#daemon-mode) · [CLI reference](#cli-reference) · [Operations](#operations) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## How it works
 
@@ -111,6 +111,49 @@ To add HTTPS on B:8443, update the arguments below and restart B, then A. Keep t
 
 Allow TCP port 8443 through B's firewall for the intended users. The HTTPS service on A presents its own certificate. Connect using a hostname covered by that certificate and pointing to B.
 
+## Configuration
+
+Both `server` and `client` accept `--config FILE`. Copy [server.json](examples/server.json) to B and [client.json](examples/client.json) to A alongside their respective keys. Replace `192.0.2.10` with B’s address and remove any mappings you do not intend to expose. The examples configure ports 8080 and 8443.
+
+```sh
+# B
+./peerchain server --config server.json
+
+# A
+./peerchain client --config client.json --log-level debug
+```
+
+- Use one JSON object per host. Field names match the flags without the leading `--`. Use numbers in `"allow-ports": [8080, 8443]`, strings in `"forward": ["8080:127.0.0.1:3000"]`, and a boolean for `"daemon"`. Other values are strings.
+- Explicit flags override file settings, which override defaults. Providing any `--forward` flags replaces the whole file list. Use `--daemon=false` to override `"daemon": true`.
+- Relative key and log paths in JSON resolve from the file’s directory. Paths on the command line resolve from the working directory. With `--config /dev/stdin`, use absolute paths in JSON to avoid resolving them under `/dev`.
+- Unknown, duplicate, or wrong-role fields fail at startup. Restart the affected process to apply changes.
+
+## Daemon mode
+
+On Linux, add `--daemon` to either command with or without a configuration file. Run these commands instead of the foreground examples.
+
+```sh
+# B
+./peerchain server --config server.json --daemon
+
+# A
+./peerchain client --config client.json --daemon --log-file client.log
+```
+
+The launcher prints the background PID and log path, then exits. For example, `peerchain client ready pid=12345 log=client.log`.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | B bound its tunnel port, or A registered all mappings. |
+| `retrying` | A's first connection attempt failed temporarily. It keeps retrying in the background. Check the log for `registered` before using the mapped ports. |
+| Nonzero exit | Startup failed. Check the reported error and log for invalid keys, port conflicts, or rejected mappings. The launcher waits up to 35 seconds for the child’s startup response. |
+
+The launcher reads the configuration once and sends the merged settings to the child over a private Unix socket. Changes take effect on restart.
+
+Log files must be regular files, separate from the configuration and both keys. Peerchain checks file identity, including symbolic and hard links, and rejects FIFOs, devices, and directories.
+
+Daemon logs append to `peerchain-server.log` or `peerchain-client.log` in the launch directory unless you set `--log-file`. Stop a daemon with `kill -TERM PID`, replacing `PID` with the printed process ID. Daemon mode does not install a service or restart an exited process.
+
 ## CLI reference
 
 Run `./peerchain <command> --help` for command-specific help. Flags are required unless a default is shown.
@@ -125,7 +168,10 @@ Run `./peerchain <command> --help` for command-specific help. Flags are required
 | `client` | `--server-key FILE` | B's pinned public key. |
 | `client` | `--forward PORT:IP:PORT` | Public port on B, IPv4 loopback address on A, target port on A. Repeat for each mapping. |
 | `server`, `client` | `--key FILE` | This host's private key. |
-| All | `--log-level LEVEL` | `debug`, `info` (default), `warn`, or `error`. Logs go to stderr. |
+| `server`, `client` | `--config FILE` | Optional JSON file. |
+| `server`, `client` | `--daemon` | Detach on Linux. Defaults to foreground. |
+| `server`, `client` | `--log-file FILE` | Append logs to a file. Foreground logging defaults to stderr. |
+| All | `--log-level LEVEL` | `debug`, `info` (default), `warn`, or `error`. |
 
 Ports must be in the range 1–65535. Each public port can appear only once per client. Use a numeric address in `127.0.0.0/8` for the target, such as `127.0.0.1`. Hostnames, LAN addresses, IPv6 targets, and UDP are unsupported.
 
